@@ -107,6 +107,10 @@ from ._C import (
     m_grouped_gemm_w4a16_fused,
     # Hyperconnection kernels
     tf32_hc_prenorm_gemm,
+    ihc_post_oe,
+    ihc_gate_mix,
+    ihc_gate_mix_norm,
+    mega_ihc,
     mega_mhc,
     bf16_mega_gate,
     # Einsum kernels
@@ -250,6 +254,7 @@ from . import testing
 from . import utils
 from .utils import *
 from .testing import bench_kineto, calc_diff
+from .ihc import pack_ihc_tf32_weights
 
 # Legacy Triton kernels
 try:

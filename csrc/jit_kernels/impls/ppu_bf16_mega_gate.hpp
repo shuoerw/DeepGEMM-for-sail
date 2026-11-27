@@ -7,9 +7,6 @@
 #include "../heuristics/mega_gate.hpp"
 
 namespace deep_gemm {
-#if !(HGGCRT_VERSION >= 12080 and defined(DG_JIT_USE_RUNTIME_API))
-DECL_LAZY_HGGC_DRIVER_FUNCTION(hgOccupancyMaxActiveBlocksPerMultiprocessor);
-#endif
 
 class PPUMegaGateRuntime final : public LaunchRuntime<PPUMegaGateRuntime> {
 public:

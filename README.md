@@ -831,6 +831,56 @@ See the [API definition](csrc/apis/mega_mhc.hpp) for argument and layout require
 and [the reference and correctness tests](tests/test_mega_mhc.py) for a
 complete invocation.
 
+#### Identity hyper-connections for MiMo V3 (M890)
+
+`deep_gemm.ihc_post_oe` applies an optional identity residual update and adds
+one to three BF16 over-encoding (OE) tensors to the trailing residual streams.
+It writes a BF16 `[T, 4, 4096]` residual. The prior branch and FP32 post-gates
+must be supplied together. An optional Boolean token mask suppresses OE where true.
+
+`deep_gemm.ihc_gate_mix` consumes the gate projection and writes BF16
+`[T, 4096]` mixed input and FP32 `[T, 4]` post-gates. It accepts FP32
+projection outputs of shape `[T, 8]`, two scales, and eight biases. This
+operator preserves the input to the model's branch RMSNorm and KV mirror.
+
+`deep_gemm.ihc_gate_mix_norm` also applies H4096 RMSNorm with a BF16 weight.
+It uses the EKK reduction order and can write the BF16 pre-normalization
+branch to `raw_output` for KV mirroring. Both gate-mix APIs take the
+already computed projection, so the model can retain its TF32 reduction.
+
+All tensors must be on the same M890 device. The caller provides disjoint
+output buffers and contiguous tensors, except for the FP8 scale layout below.
+
+`deep_gemm.mega_ihc` updates the residual, adds optional OE, computes the TF32
+projection and its reduction, predicts the gates, mixes the streams, and
+optionally applies RMSNorm. The projection takes a folded FP32 `[8, 16384]`
+weight. Its split-K accumulation order can differ from EKK.
+
+On M890P, call `pack_ihc_tf32_weights` once on the folded weight. Pass the
+result as `packed_weights` with `tiled_projection=True, split_epilogue=True`
+to use the two-launch MMA path. The projection reads adjacent BF16 pairs
+and packed TF32 weights. The second launch reduces the partials and writes
+the outputs. `mma_split_size` selects a K tile of 128, 256, or 512 features.
+
+The MMA path requires 16 to 256 tokens in multiples of 16 and 4-byte
+alignment for the residual input and output, previous branch, and OE
+streams. Calls without packed weights and calls outside those requirements
+use the single-launch scalar projection.
+
+Pass an initially zeroed contiguous INT32 `[capacity, 2]` completion tensor
+with capacity at least the token count. The scalar kernel uses it on the
+launch stream and resets the counters before exit. Serialize scalar calls
+and graph replays that share a completion tensor, or give concurrent work
+distinct tensors. Keep the tensor alive for the lifetime of any graph that
+captures it.
+
+Both `mega_ihc` and `ihc_gate_mix_norm` accept an optional
+`fp8=(values, scales)` output. They retain the BF16 normalized branch for
+consumers such as the MoE router and quantize the rounded BF16 values in
+128-channel groups with EKK's non-power-of-two scaling. Supply contiguous
+E4M3 `values` of shape `[T, 4096]` and FP32 `scales` of shape `[T, 32]`
+with strides `(1, round_up(T, 4))`.
+
 #### Einsum (batched GEMM with fused permute)
 
 We provide einsum-style batched GEMM interfaces that fuse a `(1,0,2)` permute on the LHS into the GEMM flow, currently supporting the `bhr,hdr->bhd` expression:

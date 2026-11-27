@@ -282,6 +282,15 @@ static void mega(const torch::Tensor& residual, const torch::Tensor& fn,
     for (size_t i = 0; i < oe_streams.size(); ++i)
         args.oe[kStreams - oe_streams.size() + i] = bf16_ptr(oe_streams[i]);
     if (use_mma) {
+        const auto vector_aligned = [](const void* ptr) {
+            return reinterpret_cast<uintptr_t>(ptr) % 16 == 0;
+        };
+        if (device_runtime->get_prop()->cooperativeLaunch &&
+            vector_aligned(args.residual) && vector_aligned(args.new_residual) &&
+            vector_aligned(args.previous_branch) && vector_aligned(args.norm_weight) &&
+            std::all_of(std::begin(args.oe), std::end(args.oe), vector_aligned) &&
+            launch(args, static_cast<int>(tokens), Phase::MmaFused, mma_split_size))
+            return;
         launch(args, static_cast<int>(tokens), Phase::MmaDirectProject, mma_split_size);
         launch(args, static_cast<int>(tokens), Phase::MmaFinish, mma_split_size);
     } else {

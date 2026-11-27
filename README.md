@@ -858,21 +858,25 @@ weight. Its split-K accumulation order can differ from EKK.
 
 On M890P, call `pack_ihc_tf32_weights` once on the folded weight. Pass the
 result as `packed_weights` with `tiled_projection=True, split_epilogue=True`
-to use the two-launch MMA path. The projection reads adjacent BF16 pairs
-and packed TF32 weights. The second launch reduces the partials and writes
-the outputs. `mma_split_size` selects a K tile of 128, 256, or 512 features.
+to enable packed TF32 projection. `mma_split_size` selects a K tile of
+128, 256, or 512 features. Each cooperative block stages two K splits of
+updated BF16 residuals. Once all producers for its 16-token tile publish
+their partials, one block per token reduces the gates, mixes the streams
+and writes the requested normalized and quantized outputs in the same launch.
 
-The MMA path requires 16 to 256 tokens in multiples of 16 and 4-byte
-alignment for the residual input and output, previous branch, and OE
-streams. Calls without packed weights and calls outside those requirements
-use the single-launch scalar projection.
+Packed MMA supports 16 to 256 tokens in multiples of 16 and requires 4-byte
+alignment for the residual input and output, previous branch, and OE streams.
+The cooperative path requires 16-byte alignment on those tensors and the
+optional norm weight. If the grid exceeds the device's cooperative residency
+limit or the vector alignment requirement is unmet, projection and the
+epilogue run in two launches. Other shapes and unpacked weights use the
+scalar projection.
 
 Pass an initially zeroed contiguous INT32 `[capacity, 2]` completion tensor
-with capacity at least the token count. The scalar kernel uses it on the
-launch stream and resets the counters before exit. Serialize scalar calls
-and graph replays that share a completion tensor, or give concurrent work
-distinct tensors. Keep the tensor alive for the lifetime of any graph that
-captures it.
+with capacity at least the token count. The cooperative and scalar kernels
+reset their counters before exit. Serialize calls and graph replays that
+share a completion tensor, or give concurrent work distinct tensors. Keep
+the tensor alive for the lifetime of any graph that captures it.
 
 Both `mega_ihc` and `ihc_gate_mix_norm` accept an optional
 `fp8=(values, scales)` output. They retain the BF16 normalized branch for

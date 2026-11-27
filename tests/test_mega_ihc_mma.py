@@ -8,13 +8,17 @@ pytestmark = pytest.mark.skipif(not _m890_available(), reason="requires M890P")
 
 
 @pytest.mark.parametrize(
-    "tokens, split_size", [(1, 256), (16, 128), (64, 256), (128, 512), (256, 256)]
+    "tokens, split_size, offset",
+    [(1, 256, 0), (16, 128, 0), (64, 256, 0), (128, 512, 0), (128, 512, 2), (256, 256, 0)],
 )
 @pytest.mark.parametrize("quantize", [False, True])
-def test_packed_mma_ihc(tokens, split_size, quantize):
+def test_packed_mma_ihc(tokens, split_size, offset, quantize):
     torch.manual_seed(1298)
     device = torch.device("cuda", 0)
     x = torch.randn((tokens, 4, 4096), dtype=torch.bfloat16, device=device)
+    if offset:
+        # Pair-aligned storage exercises the two-launch fallback for vector loads.
+        x = x.new_empty(x.numel() + offset)[offset:].view_as(x).copy_(x)
     prev = torch.randn_like(x[:, 0]).contiguous()
     prev_post = torch.randn((tokens, 4), device=device).sigmoid()
     fn = torch.randn((8, 16384), device=device, dtype=torch.float32) * .025
@@ -65,7 +69,7 @@ def test_packed_mma_ihc(tokens, split_size, quantize):
 
     run()
     verify()
-    if tokens == 128:
+    if tokens in (128, 256):
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             run()

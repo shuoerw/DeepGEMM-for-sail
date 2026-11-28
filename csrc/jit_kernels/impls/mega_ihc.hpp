@@ -20,14 +20,17 @@ public:
     };
 
     static auto compile_key(const Args& args) {
-        return std::make_tuple(args.phase, args.split_size);
+        return std::make_tuple(args.phase, args.split_size, args.launch_args.block_dim.x);
+    }
+
+    static std::shared_ptr<KernelRuntime> build(const Args& args) {
+        static auto compiler = LazyInit<HGCCCompiler>([] { return std::make_shared<HGCCCompiler>(); });
+        return compiler->build_cached<Runtime>(fmt::format("ppu_ihc_{}", device_name(args.phase)), args);
     }
 
     static std::string generate_impl(const Args& args) {
         const auto* op = device_name(args.phase);
-        const auto impl = (args.phase == Phase::MmaDirectProject || args.phase == Phase::MmaFinish ||
-                           args.phase == Phase::MmaFused)
-            ? fmt::format("{}<{}>", op, args.split_size) : std::string(op);
+        const auto impl = args.split_size ? fmt::format("{}<{}>", op, args.split_size) : std::string(op);
         return fmt::format(R"(
 #include <deep_gemm/impls/ppu_mega_ihc.cuh>
 extern "C" __global__ __launch_bounds__({}) void ppu_ihc_{}(deep_gemm::ihc::Args args) {{
@@ -66,41 +69,33 @@ extern "C" __global__ __launch_bounds__({}) void ppu_ihc_{}(deep_gemm::ihc::Args
     }
 };
 
-inline bool launch(const ihc::Args& kernel_args, int tokens, Phase phase, int split_size = 0) {
-    static auto compiler = LazyInit<HGCCCompiler>([] { return std::make_shared<HGCCCompiler>(); });
-    int blocks = tokens;
-    int threads = kThreads;
-    switch (phase) {
-        case Phase::PostOE: blocks *= kStreams * kBlocksPerRow; break;
-        case Phase::GateMix: blocks *= kBlocksPerRow; break;
-        case Phase::GateMixNorm: threads = kNormThreads; break;
-        case Phase::Mega: blocks *= kSplits; break;
-        case Phase::MmaDirectProject:
-            blocks = tokens / kMmaRows * (kFeatures / split_size);
-            break;
-        case Phase::MmaFinish: threads = kNormThreads; break;
-        case Phase::MmaFused:
-            threads = 2 * kThreads;
-            blocks = tokens / kMmaRows * (kFeatures / split_size / 2);
-            break;
-    }
+inline void launch(const ihc::Args& kernel_args, Phase phase, int blocks, int threads, int split_size = 0) {
     const Runtime::Args args{{dim3(blocks), dim3(threads), 0}, kernel_args, phase, split_size};
-    const auto kernel = compiler->build_cached<Runtime>(
-        fmt::format("ppu_ihc_{}", Runtime::device_name(phase)), args);
-    if (phase == Phase::MmaFused) {
-        int active_blocks = 0;
+    Runtime::launch(Runtime::build(args), args);
+}
+
+inline void launch_packed(const ihc::Args& kernel_args, int tokens, int split_size, bool vector_aligned) {
+    const int projection_blocks = tokens / kMmaRows * (kFeatures / split_size);
+    if (vector_aligned && device_runtime->get_prop()->cooperativeLaunch) {
+        constexpr int threads = kFusedSplitsPerBlock * kThreads;
+        const int blocks = projection_blocks / kFusedSplitsPerBlock;
+        const Runtime::Args args{{dim3(blocks), dim3(threads), 0}, kernel_args, Phase::MmaFused, split_size};
+        const auto kernel = Runtime::build(args);
+        int active_blocks_per_sm = 0;
 #if HGGCRT_VERSION >= 12080 && defined(DG_JIT_USE_RUNTIME_API)
         DG_HGGC_RUNTIME_CHECK(hggcOccupancyMaxActiveBlocksPerMultiprocessor(
-            &active_blocks, kernel->kernel, threads, 0));
+            &active_blocks_per_sm, kernel->kernel, threads, 0));
 #else
         DG_HGGC_DRIVER_CHECK(lazy_hgOccupancyMaxActiveBlocksPerMultiprocessor(
-            &active_blocks, kernel->kernel, threads, 0));
+            &active_blocks_per_sm, kernel->kernel, threads, 0));
 #endif
-        if (blocks > int64_t(active_blocks) * device_runtime->get_num_sms())
-            return false;
+        if (blocks <= int64_t(active_blocks_per_sm) * device_runtime->get_num_sms()) {
+            Runtime::launch(kernel, args);
+            return;
+        }
     }
-    Runtime::launch(kernel, args);
-    return true;
+    launch(kernel_args, Phase::MmaDirectProject, projection_blocks, kThreads, split_size);
+    launch(kernel_args, Phase::MmaFinish, tokens, kNormThreads, split_size);
 }
 
 } // namespace deep_gemm::ihc

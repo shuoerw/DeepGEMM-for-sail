@@ -2,16 +2,9 @@ import pytest
 import torch
 
 import deep_gemm
+from mega_ihc_reference import requires_m890
 
-
-def _m890_available():
-    if not torch.cuda.is_available():
-        return False
-    props = torch.cuda.get_device_properties(0)
-    return (props.major, props.minor) == (8, 9) and "M890" in props.name
-
-
-pytestmark = pytest.mark.skipif(not _m890_available(), reason="requires an M890 PPU")
+pytestmark = requires_m890
 
 
 @pytest.mark.parametrize("tokens", [0, 1, 8, 16, 1024])
@@ -59,7 +52,7 @@ def test_ihc_gate_mix_norm(tokens, save_raw, offset):
     post = mixes.new_empty((tokens, 4))
     deep_gemm.ihc_gate_mix(x, mixes, scale, base, raw, post)
 
-    # Preserve the descending reduction over 16 warps of 32 threads.
+    # EKK sums lanes and warps in descending shuffle order.
     squares = raw.float().square().reshape(tokens, 16, 32, 8)
     partial = squares[..., 0].clone()
     for i in range(1, 8):

@@ -2,9 +2,9 @@ import pytest
 import torch
 
 import deep_gemm
-from test_mega_ihc_single import _m890_available, _reference
+from mega_ihc_reference import ihc_reference, requires_m890
 
-pytestmark = pytest.mark.skipif(not _m890_available(), reason="requires M890P")
+pytestmark = requires_m890
 
 
 @pytest.mark.parametrize(
@@ -53,7 +53,7 @@ def test_packed_mma_ihc(tokens, split_size, offset, quantize):
         )
 
     def verify():
-        x_ref, hidden_ref, post_ref, raw_ref = _reference(
+        x_ref, hidden_ref, post_ref, raw_ref = ihc_reference(
             x, fn, scale, base, prev, prev_post, oe, mask, weight,
         )
         torch.testing.assert_close(residual, x_ref, rtol=0, atol=0)

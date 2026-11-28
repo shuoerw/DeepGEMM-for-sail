@@ -2,13 +2,14 @@ import pytest
 import torch
 
 import deep_gemm
+from mega_ihc_reference import requires_m890
+
+pytestmark = requires_m890
 
 
 @pytest.mark.parametrize("backend", ["epilogue", "mega"])
 @pytest.mark.parametrize("tokens", [1, 8, 13])
 def test_ihc_quantized_output(backend, tokens):
-    if not torch.cuda.is_available() or "M890" not in torch.cuda.get_device_name():
-        pytest.skip("requires M890P")
     quant = pytest.importorskip("mimo_v3_ppu.quant").quant_row_fp8
     torch.manual_seed(217)
     device = torch.device("cuda", 0)

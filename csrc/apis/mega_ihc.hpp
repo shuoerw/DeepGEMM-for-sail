@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <iterator>
 #include <limits>
 #include <optional>
 #include <utility>
@@ -64,7 +65,7 @@ static void post_oe(const torch::Tensor& residual, const torch::Tensor& output,
                     const std::optional<torch::Tensor>& previous_branch,
                     const std::optional<torch::Tensor>& previous_post,
                     const std::optional<torch::Tensor>& oe_mask) {
-    const int64_t tokens = check_residual(residual);
+    const int tokens = check_residual(residual);
     DG_HOST_ASSERT(!oe_streams.empty() && oe_streams.size() < kStreams);
     DG_HOST_ASSERT(previous_branch.has_value() == previous_post.has_value());
     check(output, {tokens, kStreams, kHidden}, torch::kBFloat16, residual);
@@ -94,7 +95,7 @@ static void post_oe(const torch::Tensor& residual, const torch::Tensor& output,
     }
     if (tokens) {
         const c10::cuda::CUDAGuard guard(residual.device());
-        launch(args, static_cast<int>(tokens), Phase::PostOE);
+        launch(args, Phase::PostOE, tokens * kStreams * kBlocksPerRow, kThreads);
     }
 }
 
@@ -105,7 +106,7 @@ static void gate_mix_impl(const torch::Tensor& residual, const torch::Tensor& mi
                           const std::optional<torch::Tensor>& raw_output,
                           float norm_eps, float pre_eps, float post_scale,
                           const QuantOutput& fp8 = std::nullopt) {
-    const int64_t tokens = check_residual(residual);
+    const int tokens = check_residual(residual);
     DG_HOST_ASSERT(std::isfinite(pre_eps) && std::isfinite(post_scale));
     DG_HOST_ASSERT((!raw_output && !fp8) || norm_weight);
     check(mixes, {tokens, kGates}, torch::kFloat, residual);
@@ -157,7 +158,10 @@ static void gate_mix_impl(const torch::Tensor& residual, const torch::Tensor& mi
     args.norm_weight = norm_weight ? bf16_ptr(*norm_weight) : nullptr;
     args.raw_output = raw_output ? bf16_ptr(*raw_output) : nullptr;
     args.norm_eps = norm_eps;
-    launch(args, static_cast<int>(tokens), norm_weight ? Phase::GateMixNorm : Phase::GateMix);
+    if (norm_weight)
+        launch(args, Phase::GateMixNorm, tokens, kNormThreads);
+    else
+        launch(args, Phase::GateMix, tokens * kBlocksPerRow, kThreads);
 }
 
 static void gate_mix(const torch::Tensor& residual, const torch::Tensor& mixes,
@@ -190,7 +194,7 @@ static void mega(const torch::Tensor& residual, const torch::Tensor& fn,
                  const std::optional<torch::Tensor>& raw_output, const QuantOutput& fp8,
                  bool tiled_projection, bool split_epilogue,
                  const std::optional<torch::Tensor>& packed_weights, int mma_split_size) {
-    const int64_t tokens = check_residual(residual);
+    const int tokens = check_residual(residual);
     DG_HOST_ASSERT(std::isfinite(gate_norm_eps) && gate_norm_eps > 0 &&
                    std::isfinite(norm_eps) && norm_eps > 0 &&
                    std::isfinite(pre_eps) && std::isfinite(post_scale));
@@ -250,17 +254,6 @@ static void mega(const torch::Tensor& residual, const torch::Tensor& fn,
     }
 
     const c10::cuda::CUDAGuard guard(residual.device());
-    const auto aligned = [](const torch::Tensor& value) {
-        return reinterpret_cast<uintptr_t>(value.data_ptr()) % alignof(uint32_t) == 0;
-    };
-    // The MMA kernel loads and stores adjacent BF16 pairs.
-    const bool use_mma = packed_weights && tokens <= 256 && tokens % kMmaRows == 0 &&
-        aligned(residual) && aligned(new_residual) &&
-        (!previous_branch || aligned(*previous_branch)) &&
-        std::all_of(oe_streams.begin(), oe_streams.end(), aligned);
-    const int splits = use_mma ? kFeatures / mma_split_size : kSplits;
-    const auto partials = torch::empty({tokens, splits, kGates + 1}, fn.options());
-    args.packed_fn = use_mma ? reinterpret_cast<const uint32_t*>(packed_weights->data_ptr<int>()) : nullptr;
     args.residual = bf16_ptr(residual);
     args.fn = fn.data_ptr<float>();
     args.scale = scale.data_ptr<float>();
@@ -268,7 +261,6 @@ static void mega(const torch::Tensor& residual, const torch::Tensor& fn,
     args.new_residual = bf16_ptr(new_residual);
     args.output = bf16_ptr(output);
     args.post = post.data_ptr<float>();
-    args.partials = partials.data_ptr<float>();
     args.completion = completion.data_ptr<int>();
     args.gate_norm_eps = gate_norm_eps;
     args.pre_eps = pre_eps;
@@ -281,20 +273,26 @@ static void mega(const torch::Tensor& residual, const torch::Tensor& fn,
     args.raw_output = raw_output ? bf16_ptr(*raw_output) : nullptr;
     for (size_t i = 0; i < oe_streams.size(); ++i)
         args.oe[kStreams - oe_streams.size() + i] = bf16_ptr(oe_streams[i]);
-    if (use_mma) {
-        const auto vector_aligned = [](const void* ptr) {
-            return reinterpret_cast<uintptr_t>(ptr) % 16 == 0;
+
+    const auto projection_aligned = [&](uintptr_t alignment) {
+        const auto aligned = [alignment](const void* ptr) {
+            return reinterpret_cast<uintptr_t>(ptr) % alignment == 0;
         };
-        if (device_runtime->get_prop()->cooperativeLaunch &&
-            vector_aligned(args.residual) && vector_aligned(args.new_residual) &&
-            vector_aligned(args.previous_branch) && vector_aligned(args.norm_weight) &&
-            std::all_of(std::begin(args.oe), std::end(args.oe), vector_aligned) &&
-            launch(args, static_cast<int>(tokens), Phase::MmaFused, mma_split_size))
-            return;
-        launch(args, static_cast<int>(tokens), Phase::MmaDirectProject, mma_split_size);
-        launch(args, static_cast<int>(tokens), Phase::MmaFinish, mma_split_size);
+        return aligned(args.residual) && aligned(args.new_residual) && aligned(args.previous_branch) &&
+               std::all_of(std::begin(args.oe), std::end(args.oe), aligned);
+    };
+    const bool use_mma = packed_weights && tokens <= 256 && tokens % kMmaRows == 0 &&
+                         projection_aligned(alignof(uint32_t));
+    const int splits = use_mma ? kFeatures / mma_split_size : kSplits;
+    const auto partials = torch::empty({tokens, splits, kGates + 1}, fn.options());
+    args.partials = partials.data_ptr<float>();
+    if (use_mma) {
+        args.packed_fn = reinterpret_cast<const uint32_t*>(packed_weights->data_ptr<int>());
+        const bool vector_aligned = projection_aligned(alignof(Bf16x8)) &&
+                                    reinterpret_cast<uintptr_t>(args.norm_weight) % alignof(Bf16x8) == 0;
+        launch_packed(args, tokens, mma_split_size, vector_aligned);
     } else {
-        launch(args, static_cast<int>(tokens), Phase::Mega);
+        launch(args, Phase::Mega, tokens * kSplits, kThreads);
     }
 }
 

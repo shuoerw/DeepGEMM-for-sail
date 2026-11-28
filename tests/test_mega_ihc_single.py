@@ -2,41 +2,9 @@ import pytest
 import torch
 
 import deep_gemm
+from mega_ihc_reference import ihc_reference, requires_m890
 
-
-def _m890_available():
-    if not torch.cuda.is_available():
-        return False
-    props = torch.cuda.get_device_properties(0)
-    return (props.major, props.minor) == (8, 9) and "M890" in props.name
-
-
-pytestmark = pytest.mark.skipif(not _m890_available(), reason="requires an M890P")
-
-
-def _reference(residual, fn, scale, base, previous, post, oe, mask, weight):
-    x = residual
-    if previous is not None:
-        x = torch.addcmul(x.float(), previous[:, None].float(), post[:, :, None]).bfloat16()
-    if oe:
-        x = x.clone()
-        for stream, value in enumerate(oe, start=4 - len(oe)):
-            x[:, stream] = (x[:, stream].float() + torch.where(mask[:, None], 0., value.float())).bfloat16()
-    flat = x.flatten(1).float().cpu().double()
-    bits = fn.cpu().view(torch.int32)
-    tf32 = ((bits + 4096) & ~8191).view(torch.float32).double()
-    logits = ((flat @ tf32.T) * (flat.square().mean(1, keepdim=True) + 1e-6).rsqrt()).float().cuda()
-    pre = (logits[:, :4] * scale[0] + base[:4]).sigmoid() + 1e-6
-    next_post = (logits[:, 4:] * scale[1] + base[4:]).sigmoid() * 2
-    raw = x[:, 0].float() * pre[:, 0, None]
-    for stream in range(1, 4):
-        raw = torch.addcmul(raw, x[:, stream].float(), pre[:, stream, None])
-    raw = raw.bfloat16()
-    output = raw
-    if weight is not None:
-        f = raw.float()
-        output = (f * (f.square().mean(1, keepdim=True) + 1e-6).rsqrt() * weight).bfloat16()
-    return x, output, next_post, raw
+pytestmark = requires_m890
 
 
 @pytest.mark.parametrize("tokens,with_post,oe_count,with_norm", [
@@ -71,7 +39,7 @@ def test_mega_ihc_single(tokens, with_post, oe_count, with_norm):
         )
 
     def verify():
-        expected = _reference(x, fn, scale, base, previous, old_post, oe, mask, weight)
+        expected = ihc_reference(x, fn, scale, base, previous, old_post, oe, mask, weight)
         torch.testing.assert_close(residual.view(torch.int16), expected[0].view(torch.int16), rtol=0, atol=0)
         torch.testing.assert_close(post, expected[2], rtol=2e-5, atol=5e-6)
         torch.testing.assert_close(output, expected[1], rtol=.016, atol=.001)

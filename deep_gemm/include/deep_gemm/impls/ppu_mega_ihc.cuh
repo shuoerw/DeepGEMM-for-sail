@@ -19,6 +19,11 @@ constexpr int kSplitSize = 512;
 constexpr int kSplits = kFeatures / kSplitSize;
 constexpr int kQuantGroup = 128;
 constexpr int kMmaRows = 16;
+constexpr int kFusedSplitsPerBlock = 2;
+
+struct alignas(16) Bf16x8 {
+    __ppu_bfloat16 values[kNormElements];
+};
 
 enum class Phase { PostOE, GateMix, GateMixNorm, Mega, MmaDirectProject, MmaFinish, MmaFused };
 
@@ -79,8 +84,7 @@ __device__ void post_oe(Args args) {
             value = __float2bfloat16_rn(fmaf(
                 __bfloat162float(args.previous_branch[row_offset + col]), previous_post,
                 __bfloat162float(value)));
-        // Post and OE each round to BF16 at their own boundary. EKK adds
-        // positive zero to a targeted but masked stream.
+        // A masked OE stream still adds positive zero after the post rounds to BF16.
         if (oe)
             value = __float2bfloat16_rn(
                 __bfloat162float(value) + (mask_oe ? 0.f : __bfloat162float(oe[row_offset + col])));
@@ -117,10 +121,6 @@ __device__ void gate_mix(Args args) {
     }
 }
 
-struct alignas(16) Bf16x8 {
-    __ppu_bfloat16 values[kNormElements];
-};
-
 template<bool Aligned = false>
 __device__ __forceinline__ Bf16x8 load_bf16x8(const __ppu_bfloat16* ptr) {
     if (Aligned || reinterpret_cast<uintptr_t>(ptr) % alignof(Bf16x8) == 0)
@@ -150,7 +150,6 @@ __device__ __forceinline__ void store_normalized(
     if (!args.fp8_output)
         return;
 
-    // Each half warp owns 128 consecutive rounded BF16 values.
     constexpr int kLanes = kQuantGroup / kNormElements;
     float values[kNormElements];
     float maximum = 0.f;
@@ -163,7 +162,7 @@ __device__ __forceinline__ void store_normalized(
     for (int shift = kLanes / 2; shift > 0; shift /= 2)
         maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffff, maximum, shift, kLanes));
 
-    // Match EKK's quant_row_fp8 with pow2=False, including its zero group.
+    // EKK uses a unit scale for an all-zero FP8 group.
     const float gain = maximum == 0.f ? 1.f : 448.f / maximum;
     if (column % kQuantGroup == 0)
         args.fp8_scales[row + (column / kQuantGroup) * args.fp8_scale_stride] = 1.f / gain;
@@ -195,7 +194,6 @@ __device__ void gate_mix_norm(Args args) {
     __shared__ float warp_sums[kWarps];
     __shared__ float inv_rms;
 
-    // Make the four pre-gates available to each warp without a block barrier.
     const float gate = lane < kStreams ? sigmoid_gate(args, row, lane) + args.pre_eps : 0.f;
     float pre[kStreams];
     #pragma unroll
@@ -224,8 +222,7 @@ __device__ void gate_mix_norm(Args args) {
     if (args.raw_output)
         store_bf16x8(args.raw_output + row_offset + column, rounded);
 
-    // Match the H4096 EKK reduction: eight adjacent values per thread, then
-    // descending shuffle distances within each warp and across warp sums.
+    // EKK reduces eight adjacent values per lane, then sums lanes and warps high-first.
     const float warp_sum = reduce_high_first<kWarpSize>(sqr_sum);
     if (lane == 0)
         warp_sums[warp] = warp_sum;
@@ -321,9 +318,8 @@ __device__ void finish_mega(Args args, int row) {
     __shared__ float inv_rms;
 
     const float* partials = args.partials + int64_t(row) * Splits * (kGates + 1);
-    __shared__ float cached[StagePartials ? Splits * (kGates + 1) : 1];
     if constexpr (StagePartials) {
-        // Fetch consecutive coefficients together, then sum each gate in split order.
+        __shared__ float cached[Splits * (kGates + 1)];
         for (int i = thread; i < Splits * (kGates + 1); i += Threads)
             cached[i] = partials[i];
         __syncthreads();
@@ -408,9 +404,7 @@ __device__ void mega(Args args) {
     __shared__ bool last;
     project_split(args, row, split, warp_partials);
 
-    // Publish the scratch writes with the same release/acquire barrier used by
-    // Mega mHC. A separate ticket elects a single consumer after publication.
-    // Earlier blocks exit, so forward progress does not require concurrent residency.
+    // The last ticket holder consumes all published partials and resets both counters.
     cutlass::Barrier::arrive_inc(args.completion, thread, 2 * row, 1);
     if (thread == 0)
         last = atomicAdd(args.completion + 2 * row + 1, 1) == kSplits - 1;
@@ -438,9 +432,9 @@ __device__ __forceinline__ void mma_m16n8(
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
 
-// Each group of 128 threads stages one K split and computes its gate and RMS partials.
-template<int SplitSize, int Teams = 1>
-__device__ void project_direct(Args args, int first_row, int split) {
+template<int SplitSize, bool Fused>
+__device__ void project_packed_tile(Args args, int first_row, int split) {
+    constexpr int Teams = Fused ? kFusedSplitsPerBlock : 1;
     constexpr int Warps = kThreads / 32;
     constexpr int WarpFeatures = SplitSize / Warps;
     constexpr int Splits = kFeatures / SplitSize;
@@ -449,30 +443,28 @@ __device__ void project_direct(Args args, int first_row, int split) {
     const int warp = thread / 32;
     const int lane = thread % 32;
     const int frac = lane % 4;
-    const int row0 = first_row + lane / 4;
-    const int row1 = row0 + 8;
-    const int base = split * SplitSize + warp * WarpFeatures;
-    const int stream = base / kHidden;
+    const int split_base = split * SplitSize;
+    const int warp_base = split_base + warp * WarpFeatures;
+    const int stream = split_base / kHidden;
+    static_assert(kHidden % SplitSize == 0);
     constexpr int vectors_per_split = SplitSize / kNormElements;
     __shared__ Bf16x8 updated[Teams][kMmaRows][vectors_per_split];
     __shared__ float team_partials[Teams][Warps][kMmaRows][kGates + 1];
     auto& tile = updated[team];
     auto& warp_partials = team_partials[team];
-    const int split_base = split * SplitSize;
     const auto* oe = args.oe[stream];
 
-    // Write each updated BF16 vector once. Reuse it on chip as the MMA
-    // operand and for the sum of squares, with the original rounding points.
     #pragma unroll
     for (int i = thread; i < kMmaRows * vectors_per_split; i += kThreads) {
-        const int row = first_row + i / vectors_per_split;
+        const int tile_row = i / vectors_per_split;
+        const int row = first_row + tile_row;
         const int vector = i % vectors_per_split;
         const int offset = vector * kNormElements;
         const int64_t residual_offset = int64_t(row) * kFeatures + split_base + offset;
         const int64_t branch_offset = int64_t(row) * kHidden + split_base % kHidden + offset;
-        auto value = load_bf16x8<(Teams == 2)>(args.residual + residual_offset);
+        auto value = load_bf16x8<Fused>(args.residual + residual_offset);
         if (args.previous_branch) {
-            const auto previous = load_bf16x8<(Teams == 2)>(args.previous_branch + branch_offset);
+            const auto previous = load_bf16x8<Fused>(args.previous_branch + branch_offset);
             const float post = args.previous_post[row * kStreams + stream];
             #pragma unroll
             for (int j = 0; j < kNormElements; ++j)
@@ -481,25 +473,26 @@ __device__ void project_direct(Args args, int first_row, int split) {
         }
         if (oe) {
             const bool masked = args.oe_mask && args.oe_mask[row];
-            const auto contribution = load_bf16x8<(Teams == 2)>(oe + branch_offset);
+            const auto contribution = load_bf16x8<Fused>(oe + branch_offset);
             #pragma unroll
             for (int j = 0; j < kNormElements; ++j)
                 value.values[j] = __float2bfloat16_rn(__bfloat162float(value.values[j]) +
                     (masked ? 0.f : __bfloat162float(contribution.values[j])));
         }
-        store_bf16x8<(Teams == 2)>(args.new_residual + residual_offset, value);
-        tile[row - first_row][vector] = value;
+        store_bf16x8<Fused>(args.new_residual + residual_offset, value);
+        tile[tile_row][vector] = value;
     }
     __syncthreads();
-    const auto* matrix_weights = reinterpret_cast<const uint2*>(args.packed_fn) + (base / 8) * 32 + lane;
+    const auto* matrix_weights = reinterpret_cast<const uint2*>(args.packed_fn) + (warp_base / 8) * 32 + lane;
+    const int row = lane / 4;
     float out0[4] = {}, out1[4] = {};
     float sq0 = 0.f, sq1 = 0.f;
     #pragma unroll
     for (int i = 0; i < WarpFeatures; i += 8) {
         const auto weights = matrix_weights[(i / 8) * 32];
         const int vector = (warp * WarpFeatures + i) / kNormElements;
-        const auto* low = tile[row0 - first_row][vector].values;
-        const auto* high = tile[row1 - first_row][vector].values;
+        const auto* low = tile[row][vector].values;
+        const auto* high = tile[row + 8][vector].values;
         const auto a0 = __float_as_uint(__bfloat162float(low[frac]));
         const auto a1 = __float_as_uint(__bfloat162float(high[frac]));
         const auto a2 = __float_as_uint(__bfloat162float(low[frac + 4]));
@@ -516,7 +509,6 @@ __device__ void project_direct(Args args, int first_row, int split) {
         sq1 = fmaf(f1.y, f1.y, sq1);
     }
 
-    const int row = lane / 4;
     warp_partials[warp][row][2 * frac] = out0[0] + out1[0];
     warp_partials[warp][row][2 * frac + 1] = out0[1] + out1[1];
     warp_partials[warp][row + 8][2 * frac] = out0[2] + out1[2];
@@ -546,7 +538,7 @@ template<int SplitSize>
 __device__ void mma_direct_project(Args args) {
 #if defined(__HGGC_ARCH__) && __HGGC_ARCH__ >= 150
     constexpr int Splits = kFeatures / SplitSize;
-    project_direct<SplitSize>(args, (blockIdx.x / Splits) * kMmaRows, blockIdx.x % Splits);
+    project_packed_tile<SplitSize, false>(args, (blockIdx.x / Splits) * kMmaRows, blockIdx.x % Splits);
 #endif
 }
 
@@ -558,23 +550,22 @@ __device__ void mma_finish(Args args) {
 template<int SplitSize>
 __device__ void mma_fused(Args args) {
 #if defined(__HGGC_ARCH__) && __HGGC_ARCH__ >= 150
-    constexpr int teams = 2;
     constexpr int splits = kFeatures / SplitSize;
-    constexpr int producers = splits / teams;
-    static_assert(producers >= kMmaRows && splits % teams == 0);
+    constexpr int producers = splits / kFusedSplitsPerBlock;
+    static_assert(producers >= kMmaRows && splits % kFusedSplitsPerBlock == 0);
     const int local = blockIdx.x % producers;
     const int tile = blockIdx.x / producers;
     const int first_row = tile * kMmaRows;
-    project_direct<SplitSize, teams>(args, first_row, local * teams + threadIdx.x / kThreads);
+    const int split = local * kFusedSplitsPerBlock + threadIdx.x / kThreads;
+    project_packed_tile<SplitSize, true>(args, first_row, split);
 
-    // The cooperative launch guarantees residency for every contributor.
-    // Only this tile's producers have to publish before its rows can finish.
+    // Each tile has its own publication barrier and one consumer block per row.
     int* counters = args.completion + 2 * tile;
     cutlass::Barrier::arrive_inc(counters, threadIdx.x, 0, 1);
     if (local >= kMmaRows)
         return;
     cutlass::Barrier::wait_eq(counters, threadIdx.x, 0, producers);
-    finish_mega<splits, teams * kThreads, true, true>(args, first_row + local);
+    finish_mega<splits, kFusedSplitsPerBlock * kThreads, true, true>(args, first_row + local);
     __syncthreads();
     if (threadIdx.x == 0 && atomicAdd(counters + 1, 1) == kMmaRows - 1) {
         atomicExch(counters, 0);

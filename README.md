@@ -844,7 +844,7 @@ projection outputs of shape `[T, 8]`, two scales, and eight biases. This
 operator preserves the input to the model's branch RMSNorm and KV mirror.
 
 `deep_gemm.ihc_gate_mix_norm` also applies H4096 RMSNorm with a BF16 weight.
-It uses the EKK reduction order and can write the BF16 pre-normalization
+It reduces the RMSNorm sum in a fixed order and can write the BF16 pre-normalization
 branch to `raw_output` for KV mirroring. Both gate-mix APIs take the
 already computed projection, so the model can retain its TF32 reduction.
 
@@ -854,34 +854,35 @@ output buffers and contiguous tensors, except for the FP8 scale layout below.
 `deep_gemm.mega_ihc` updates the residual, adds optional OE, computes the TF32
 projection and its reduction, predicts the gates, mixes the streams, and
 optionally applies RMSNorm. The projection takes a folded FP32 `[8, 16384]`
-weight. Its split-K accumulation order can differ from EKK.
+weight. Each split accumulates 1024 consecutive features in one TF32 MMA
+chain. The gate epilogue adds both the projections and the sums of squares
+from the 16 splits in ascending order.
 
-On M890P, call `pack_ihc_tf32_weights` once on the folded weight. Pass the
-result as `packed_weights` with `tiled_projection=True, split_epilogue=True`
-to enable packed TF32 projection. `mma_split_size` selects a K tile of
-128, 256, or 512 features. Each cooperative block stages two K splits of
-updated BF16 residuals. Once all producers for its 16-token tile publish
-their partials, one block per token reduces the gates, mixes the streams
-and writes the requested normalized and quantized outputs in the same launch.
+On M890P, call `pack_ihc_tf32_weights` once on the folded weight and pass
+the result as `packed_weights` with `tiled_projection=True, split_epilogue=True`.
+Repack after changing the folded weight. The kernel can also convert unpacked
+weights during the projection. The `mma_split_size` argument accepts the
+legacy hints 128, 256 and 512 for compatibility. All three use the same
+1024-feature accumulation order.
 
-Packed MMA supports 16 to 256 tokens in multiples of 16 and requires 4-byte
-alignment for the residual input and output, previous branch, and OE streams.
-The cooperative path requires 16-byte alignment on those tensors and the
-optional norm weight. If the grid exceeds the device's cooperative residency
-limit or the vector alignment requirement is unmet, projection and the
-epilogue run in two launches. Other shapes and unpacked weights use the
-scalar projection.
+Each block stages the updated BF16 residual and projection weights for one
+split and up to 16 token rows. On a cooperatively launched grid, one block
+per token completes the gates, stream mixing, optional RMSNorm and FP8
+quantization. Partial token tiles are supported. Cooperative launch requires
+the entire grid to fit concurrently and 16-byte alignment for the residuals,
+previous branch, OE streams and optional norm weight. Other layouts and
+larger grids use a separate epilogue with the same arithmetic.
 
 Pass an initially zeroed contiguous INT32 `[capacity, 2]` completion tensor
-with capacity at least the token count. The cooperative and scalar kernels
-reset their counters before exit. Serialize calls and graph replays that
-share a completion tensor, or give concurrent work distinct tensors. Keep
-the tensor alive for the lifetime of any graph that captures it.
+with capacity at least the token count. The cooperative kernel resets its
+counters before exit. Serialize calls and graph replays that share a completion
+tensor, or give concurrent work distinct tensors. Keep the tensor alive for
+the lifetime of any graph that captures it.
 
 Both `mega_ihc` and `ihc_gate_mix_norm` accept an optional
 `fp8=(values, scales)` output. They retain the BF16 normalized branch for
 consumers such as the MoE router and quantize the rounded BF16 values in
-128-channel groups with EKK's non-power-of-two scaling. Supply contiguous
+128-channel groups with non-power-of-two scaling. Supply contiguous
 E4M3 `values` of shape `[T, 4096]` and FP32 `scales` of shape `[T, 32]`
 with strides `(1, round_up(T, 4))`.
 

@@ -52,7 +52,7 @@ def test_ihc_gate_mix_norm(tokens, save_raw, offset):
     post = mixes.new_empty((tokens, 4))
     deep_gemm.ihc_gate_mix(x, mixes, scale, base, raw, post)
 
-    # EKK sums lanes and warps in descending shuffle order.
+    # Sum lanes and warps in descending shuffle order.
     squares = raw.float().square().reshape(tokens, 16, 32, 8)
     partial = squares[..., 0].clone()
     for i in range(1, 8):

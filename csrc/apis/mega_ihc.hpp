@@ -281,19 +281,15 @@ static void mega(const torch::Tensor& residual, const torch::Tensor& fn,
         return aligned(args.residual) && aligned(args.new_residual) && aligned(args.previous_branch) &&
                std::all_of(std::begin(args.oe), std::end(args.oe), aligned);
     };
-    const bool use_mma = packed_weights && tokens <= 256 && tokens % kMmaRows == 0 &&
-                         projection_aligned(alignof(uint32_t));
-    const int splits = use_mma ? kFeatures / mma_split_size : kSplits;
-    const auto partials = torch::empty({tokens, splits, kGates + 1}, fn.options());
+    args.tokens = tokens;
+    const auto partials = torch::empty({tokens, kProjectionSplits, kGates + 1}, fn.options());
     args.partials = partials.data_ptr<float>();
-    if (use_mma) {
+    if (packed_weights)
         args.packed_fn = reinterpret_cast<const uint32_t*>(packed_weights->data_ptr<int>());
-        const bool vector_aligned = projection_aligned(alignof(Bf16x8)) &&
-                                    reinterpret_cast<uintptr_t>(args.norm_weight) % alignof(Bf16x8) == 0;
-        launch_packed(args, tokens, mma_split_size, vector_aligned);
-    } else {
-        launch(args, Phase::Mega, tokens * kSplits, kThreads);
-    }
+
+    const bool vector_aligned = projection_aligned(alignof(Bf16x8)) &&
+                                reinterpret_cast<uintptr_t>(args.norm_weight) % alignof(Bf16x8) == 0;
+    launch_projection(args, vector_aligned);
 }
 
 static void register_apis(pybind11::module_& m) {

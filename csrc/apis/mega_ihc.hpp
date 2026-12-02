@@ -282,13 +282,15 @@ static void mega(const torch::Tensor& residual, const torch::Tensor& fn,
                std::all_of(std::begin(args.oe), std::end(args.oe), aligned);
     };
     args.tokens = tokens;
-    const auto partials = torch::empty({tokens, kProjectionSplits, kGates + 1}, fn.options());
-    args.partials = partials.data_ptr<float>();
     if (packed_weights)
         args.packed_fn = reinterpret_cast<const uint32_t*>(packed_weights->data_ptr<int>());
 
     const bool vector_aligned = projection_aligned(alignof(Bf16x8)) &&
                                 reinterpret_cast<uintptr_t>(args.norm_weight) % alignof(Bf16x8) == 0;
+    if (launch_row_projection(args, vector_aligned))
+        return;
+    const auto partials = torch::empty({tokens, kProjectionSplits, kGates + 1}, fn.options());
+    args.partials = partials.data_ptr<float>();
     launch_projection(args, vector_aligned);
 }
 

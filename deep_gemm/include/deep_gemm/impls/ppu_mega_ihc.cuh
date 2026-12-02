@@ -20,12 +20,19 @@ constexpr int kProjectionSplits = kFeatures / kProjectionSplit;
 constexpr int kQuantGroup = 128;
 constexpr int kMmaRows = 16;
 constexpr int kProjectionThreads = 256;
+constexpr int kStreamedRows = 4;
+constexpr int kStreamedVectors = 8;
+constexpr int kStreamedStages = 2;
+
+constexpr int row_projection_tile(int tokens) {
+    return tokens == 128 ? 2 : 1;
+}
 
 struct alignas(16) Bf16x8 {
     __ppu_bfloat16 values[kNormElements];
 };
 
-enum class Phase { PostOE, GateMix, GateMixNorm, MmaDirectProject, MmaFinish, MmaFused };
+enum class Phase { PostOE, GateMix, GateMixNorm, MmaTile, MmaFused, MmaRow, MmaRowStreamed };
 
 struct Args {
     const __ppu_bfloat16* residual;
@@ -245,41 +252,36 @@ __device__ void gate_mix_norm(Args args) {
     store_normalized(args, row, column, normalized);
 }
 
-template<int Threads, bool Aligned = false>
-__device__ void finish_mega(Args args, int row) {
+template<int Threads, bool Aligned = false, int Groups = 1>
+__device__ void finish_row(const Args& args, int row, const __ppu_bfloat16* residual, const float* partials) {
     constexpr int kPositions = kNormThreads / Threads;
     constexpr int kWarps = Threads / 32;
-    const int thread = threadIdx.x;
+    const int thread = threadIdx.x % Threads;
+    const int group = threadIdx.x / Threads;
     const int lane = thread % 32;
     const int warp = thread / 32;
     const int64_t row_offset = int64_t(row) * kHidden;
-    const auto* residual = args.new_residual + row_offset * kStreams;
-    __shared__ float coefficients[kGates + 1];
-    __shared__ float pre[kStreams];
-    __shared__ float warp_sums[kNormThreads / 32];
-    __shared__ float inv_rms;
-
-    constexpr int partial_count = kProjectionSplits * (kGates + 1);
-    __shared__ float partials[partial_count];
-    for (int i = thread; i < partial_count; i += Threads)
-        partials[i] = args.partials[int64_t(row) * partial_count + i];
-    __syncthreads();
-    if (thread <= kGates) {
+    __shared__ float pre_storage[Groups][kStreams];
+    __shared__ float sum_storage[Groups][kNormThreads / 32];
+    __shared__ float norm_storage[Groups];
+    auto* pre = pre_storage[group];
+    auto* warp_sums = sum_storage[group];
+    auto& inv_rms = norm_storage[group];
+    if (warp == 0) {
         float sum = 0.f;
-        #pragma unroll
-        for (int split = 0; split < kProjectionSplits; ++split)
-            sum += partials[split * (kGates + 1) + thread];
-        coefficients[thread] = sum;
-    }
-    __syncthreads();
-    if (thread < kGates) {
-        const float rms = rsqrtf(coefficients[kGates] / kFeatures + args.gate_norm_eps);
-        const float logit = fmaf(coefficients[thread] * rms, args.scale[thread / kStreams], args.base[thread]);
-        const float sigmoid = 1.f / (1.f + expf(-logit));
-        if (thread < kStreams)
-            pre[thread] = sigmoid + args.pre_eps;
-        else
-            args.post[row * kStreams + thread - kStreams] = sigmoid * args.post_scale;
+        if (lane <= kGates) {
+            #pragma unroll
+            for (int split = 0; split < kProjectionSplits; ++split)
+                sum += partials[split * (kGates + 1) + lane];
+        }
+        float squares = __shfl_sync(0xffffffffu, sum, kGates);
+        if (lane < kGates) {
+            float rms = rsqrtf(squares / kFeatures + args.gate_norm_eps);
+            float logit = fmaf(sum * rms, args.scale[lane / kStreams], args.base[lane]);
+            float gate = 1.f / (1.f + expf(-logit));
+            if (lane < kStreams) pre[lane] = gate + args.pre_eps;
+            else args.post[row * kStreams + lane - kStreams] = gate * args.post_scale;
+        }
     }
     __syncthreads();
 
@@ -335,6 +337,16 @@ __device__ void finish_mega(Args args, int row) {
     }
 }
 
+template<int Threads, bool Aligned = false>
+__device__ void finish_mega(Args args, int row) {
+    constexpr int partial_count = kProjectionSplits * (kGates + 1);
+    __shared__ float partials[partial_count];
+    for (int i = threadIdx.x; i < partial_count; i += Threads)
+        partials[i] = args.partials[int64_t(row) * partial_count + i];
+    __syncthreads();
+    finish_row<Threads, Aligned>(args, row, args.new_residual + int64_t(row) * kFeatures, partials);
+}
+
 #if defined(__HGGC_ARCH__) && __HGGC_ARCH__ >= 150
 __device__ __forceinline__ void mma_m16n8(
         float (&d)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
@@ -355,6 +367,47 @@ __device__ __forceinline__ uint32_t tf32_bits(float value) {
 struct alignas(16) ProjectionRowFragment {
     __ppu_bfloat162 pairs[4];
 };
+
+__device__ __forceinline__ void apply_branch(Bf16x8& residual, const Bf16x8& branch, float gate) {
+    #pragma unroll
+    for (int i = 0; i < kNormElements; ++i)
+        residual.values[i] = __float2bfloat16_rn(fmaf(
+            __bfloat162float(branch.values[i]), gate, __bfloat162float(residual.values[i])));
+}
+
+__device__ __forceinline__ void apply_oe(Bf16x8& residual, const Bf16x8& oe, bool masked) {
+    #pragma unroll
+    for (int i = 0; i < kNormElements; ++i)
+        residual.values[i] = __float2bfloat16_rn(
+            __bfloat162float(residual.values[i]) + (masked ? 0.f : __bfloat162float(oe.values[i])));
+}
+
+__device__ __forceinline__ ProjectionRowFragment projection_fragment(const Bf16x8& value) {
+    ProjectionRowFragment fragment;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i)
+        fragment.pairs[i] = __halves2bfloat162(value.values[i], value.values[i + 4]);
+    return fragment;
+}
+
+template<bool Aligned>
+__device__ __forceinline__ Bf16x8 update_residual(const Args& args, int row, int stream, int column, const __ppu_bfloat16* oe) {
+    const int64_t residual_offset = (int64_t(row) * kStreams + stream) * kHidden + column;
+    const int64_t branch_offset = int64_t(row) * kHidden + column;
+    auto value = load_bf16x8<Aligned>(args.residual + residual_offset);
+    if (args.previous_branch) {
+        const auto previous = load_bf16x8<Aligned>(args.previous_branch + branch_offset);
+        const float post = args.previous_post[row * kStreams + stream];
+        apply_branch(value, previous, post);
+    }
+    if (oe) {
+        const bool masked = args.oe_mask && args.oe_mask[row];
+        const auto contribution = load_bf16x8<Aligned>(oe + branch_offset);
+        apply_oe(value, contribution, masked);
+    }
+    store_bf16x8<Aligned>(args.new_residual + residual_offset, value);
+    return value;
+}
 
 template<bool Aligned>
 __device__ void project_exact(Args args, int first_row, int split) {
@@ -387,32 +440,8 @@ __device__ void project_exact(Args args, int first_row, int split) {
             continue;
         }
         const int offset = vector * kNormElements;
-        const int64_t residual_offset = int64_t(row) * kFeatures + split_base + offset;
-        const int64_t branch_offset = int64_t(row) * kHidden + split_base % kHidden + offset;
-        auto value = load_bf16x8<Aligned>(args.residual + residual_offset);
-        if (args.previous_branch) {
-            const auto previous = load_bf16x8<Aligned>(args.previous_branch + branch_offset);
-            const float post = args.previous_post[row * kStreams + stream];
-            #pragma unroll
-            for (int j = 0; j < kNormElements; ++j)
-                value.values[j] = __float2bfloat16_rn(fmaf(__bfloat162float(previous.values[j]),
-                                                          post, __bfloat162float(value.values[j])));
-        }
-        if (oe) {
-            const bool masked = args.oe_mask && args.oe_mask[row];
-            const auto contribution = load_bf16x8<Aligned>(oe + branch_offset);
-            #pragma unroll
-            for (int j = 0; j < kNormElements; ++j)
-                value.values[j] = __float2bfloat16_rn(__bfloat162float(value.values[j]) +
-                    (masked ? 0.f : __bfloat162float(contribution.values[j])));
-        }
-        store_bf16x8<Aligned>(args.new_residual + residual_offset, value);
-        ProjectionRowFragment fragment;
-        #pragma unroll
-        for (int j = 0; j < 4; ++j)
-            fragment.pairs[j] =
-                __halves2bfloat162(value.values[j], value.values[j + 4]);
-        tile[tile_row][vector] = fragment;
+        const auto value = update_residual<Aligned>(args, row, stream, split_base % kHidden + offset, oe);
+        tile[tile_row][vector] = projection_fragment(value);
     }
 
     __syncthreads();
@@ -453,34 +482,205 @@ __device__ void project_exact(Args args, int first_row, int split) {
 
 #endif
 
-__device__ void mma_direct_project(Args args) {
+template<int Tokens>
+__device__ __forceinline__ void mma_row(const Args& args) {
 #if defined(__HGGC_ARCH__) && __HGGC_ARCH__ >= 150
-    project_exact<false>(args, blockIdx.x / kProjectionSplits * kMmaRows, blockIdx.x % kProjectionSplits);
+    constexpr int Rows = row_projection_tile(Tokens);
+    static_assert(Tokens % Rows == 0);
+    static_assert(Tokens == 32 || Tokens == 128);
+    static_assert(kNormThreads == 32 * kProjectionSplits);
+    constexpr int vectors = kFeatures / kNormElements;
+    constexpr int split_vectors = kProjectionSplit / kNormElements;
+    extern __shared__ __align__(16) unsigned char storage[];
+    auto* values = reinterpret_cast<Bf16x8*>(storage);
+    __shared__ float projected[Rows][kProjectionSplits][kGates + 1];
+    const int first = blockIdx.x * Rows;
+    for (int index = threadIdx.x; index < Rows * vectors; index += blockDim.x) {
+        const int sample = index / vectors;
+        const int row = first + sample;
+        if (row >= args.tokens) {
+            values[index] = {};
+            continue;
+        }
+        const int feature = (index % vectors) * kNormElements;
+        const int stream = feature / kHidden;
+        values[index] = update_residual<true>(args, row, stream, feature % kHidden, args.oe[stream]);
+    }
+    __syncthreads();
+    const int split = threadIdx.x / 32;
+    const int lane = threadIdx.x % 32;
+    // Duplicate the owned rows in unused MMA lanes; each warp accumulates one complete K split.
+    const int sample = (lane / 4) % Rows;
+    const int frac = lane % 4;
+    const auto* weight = reinterpret_cast<const uint2*>(args.packed_fn) + split * split_vectors * 32 + lane;
+    float dot[4] = {};
+    float squares = 0.f;
+    #pragma unroll 16
+    for (int k = 0; k < split_vectors; ++k) {
+        const auto& v = values[sample * vectors + split * split_vectors + k];
+        const float lo = __bfloat162float(v.values[frac]);
+        const float hi = __bfloat162float(v.values[frac + 4]);
+        const uint2 w = weight[k * 32];
+        mma_m16n8(dot, __float_as_uint(lo), __float_as_uint(lo), __float_as_uint(hi),
+                  __float_as_uint(hi), w.x, w.y);
+        squares += fmaf(lo, lo, hi * hi);
+    }
+    #pragma unroll
+    for (int shift = 1; shift <= 2; shift *= 2)
+        squares += __shfl_xor_sync(0xffffffffu, squares, shift);
+    if (lane < 4 * Rows) {
+        projected[sample][split][2 * frac] = dot[0];
+        projected[sample][split][2 * frac + 1] = dot[1];
+        if (frac == 0)
+            projected[sample][split][kGates] = squares;
+    }
+    __syncthreads();
+    const int row = threadIdx.x / (kNormThreads / Rows);
+    finish_row<kNormThreads / Rows, true, Rows>(args, first + row,
+        reinterpret_cast<const __ppu_bfloat16*>(values + row * vectors), &projected[row][0][0]);
+
 #endif
 }
 
-__device__ void mma_finish(Args args) {
-    finish_mega<kNormThreads>(args, blockIdx.x);
+#if defined(__HGGC_ARCH__) && __HGGC_ARCH__ >= 150
+struct ResidualSegment {
+    const __ppu_bfloat16* residual;
+    const __ppu_bfloat16* previous;
+    const __ppu_bfloat16* oe;
+    __ppu_bfloat16* output;
+    float gate;
+    bool masked;
+};
+
+struct ProjectionInputs {
+    Bf16x8 residual;
+    Bf16x8 previous;
+    Bf16x8 oe;
+};
+
+__device__ __forceinline__ ProjectionInputs prefetch_inputs(const ResidualSegment& segment, int column) {
+    ProjectionInputs inputs{};
+    inputs.residual = load_bf16x8<true>(segment.residual + column);
+    if (segment.previous)
+        inputs.previous = load_bf16x8<true>(segment.previous + column);
+    if (segment.oe)
+        inputs.oe = load_bf16x8<true>(segment.oe + column);
+    return inputs;
 }
 
+__device__ __forceinline__ ProjectionRowFragment update_fragment(
+        const ResidualSegment& segment, int column, ProjectionInputs inputs) {
+    if (segment.previous)
+        apply_branch(inputs.residual, inputs.previous, segment.gate);
+    if (segment.oe)
+        apply_oe(inputs.residual, inputs.oe, segment.masked);
+    store_bf16x8<true>(segment.output + column, inputs.residual);
+    return projection_fragment(inputs.residual);
+}
+#endif
+
+__device__ __forceinline__ void mma_row_streamed(const Args& args) {
+#if defined(__HGGC_ARCH__) && __HGGC_ARCH__ >= 150
+    constexpr int kRows = kStreamedRows;
+    constexpr int kChunk = kStreamedVectors;
+    constexpr int kSplitVectors = kProjectionSplit / kNormElements;
+    static_assert(kRows * kChunk == 32 && kNormThreads == 32 * kProjectionSplits);
+    extern __shared__ __align__(16) unsigned char storage[];
+    __shared__ float partials[kRows][kProjectionSplits][kGates + 1];
+    const int first = blockIdx.x * kRows;
+    const int warp = threadIdx.x / 32;
+    const int lane = threadIdx.x % 32;
+    const int pair = lane % 4;
+    const int mma_row = (lane / 4) % kRows;
+    auto* tile = reinterpret_cast<ProjectionRowFragment*>(storage) + warp * kRows * kChunk;
+    const auto* weights = reinterpret_cast<const uint2*>(args.packed_fn) + warp * kSplitVectors * 32 + lane;
+
+    const int row = first + lane / kChunk;
+    const int feature = warp * kProjectionSplit + (lane % kChunk) * kNormElements;
+    const int64_t residual_offset = int64_t(row) * kFeatures + feature;
+    const int64_t branch_offset = int64_t(row) * kHidden + feature % kHidden;
+    const int stream = warp / (kHidden / kProjectionSplit);
+    const ResidualSegment segment{
+        args.residual + residual_offset,
+        args.previous_branch ? args.previous_branch + branch_offset : nullptr,
+        args.oe[stream] ? args.oe[stream] + branch_offset : nullptr,
+        args.new_residual + residual_offset,
+        args.previous_post ? args.previous_post[row * kStreams + stream] : 0.f,
+        args.oe_mask && args.oe_mask[row]
+    };
+    float dot[4] = {};
+    float squares = 0.f;
+    auto inputs = prefetch_inputs(segment, 0);
+    // One warp owns a K split. Its next inputs are loaded while the current shared tile feeds MMA.
+    #pragma unroll 2
+    for (int start = 0; start < kSplitVectors; start += kChunk) {
+        const int stage = (start / kChunk) % kStreamedStages;
+        auto* current = tile + stage * kProjectionSplits * kRows * kChunk;
+        current[lane] = update_fragment(segment, start * kNormElements, inputs);
+        __syncwarp();
+        if (start + kChunk < kSplitVectors)
+            inputs = prefetch_inputs(segment, (start + kChunk) * kNormElements);
+        #pragma unroll
+        for (int k = 0; k < kChunk; ++k) {
+            const float2 x = __bfloat1622float2(current[mma_row * kChunk + k].pairs[pair]);
+            const uint2 weight = weights[(start + k) * 32];
+            mma_m16n8(dot, __float_as_uint(x.x), __float_as_uint(x.x),
+                      __float_as_uint(x.y), __float_as_uint(x.y), weight.x, weight.y);
+            squares += fmaf(x.x, x.x, x.y * x.y);
+        }
+    }
+    #pragma unroll
+    for (int shift = 1; shift <= 2; shift *= 2)
+        squares += __shfl_xor_sync(0xffffffffu, squares, shift);
+    if (lane / 4 < kRows) {
+        auto* partial = partials[mma_row][warp];
+        partial[2 * pair] = dot[0];
+        partial[2 * pair + 1] = dot[1];
+        if (pair == 0)
+            partial[kGates] = squares;
+    }
+    __syncthreads();
+    const int output_row = threadIdx.x / (kNormThreads / kRows);
+    finish_row<kNormThreads / kRows, true, kRows>(
+        args, first + output_row, args.new_residual + int64_t(first + output_row) * kFeatures,
+        &partials[output_row][0][0]);
+#endif
+}
+
+__device__ void mma_tile(Args args) {
+#if defined(__HGGC_ARCH__) && __HGGC_ARCH__ >= 150
+    const int first_row = blockIdx.x * kMmaRows;
+    for (int split = 0; split < kProjectionSplits; ++split) {
+        project_exact<false>(args, first_row, split);
+        __syncthreads();
+    }
+    for (int row = first_row; row < first_row + min(kMmaRows, args.tokens - first_row); ++row) {
+        finish_mega<kProjectionThreads>(args, row);
+        __syncthreads();
+    }
+#endif
+}
+
+template<bool Aligned>
 __device__ void mma_fused(Args args) {
 #if defined(__HGGC_ARCH__) && __HGGC_ARCH__ >= 150
     static_assert(kProjectionSplits == kMmaRows);
     const int split = blockIdx.x % kProjectionSplits;
-    const int tile = blockIdx.x / kProjectionSplits;
-    const int first_row = tile * kMmaRows;
-    project_exact<true>(args, first_row, split);
-    __syncthreads();
-    // A cooperative grid keeps every producer resident while the row consumers wait.
-    int* counters = args.completion + 2 * tile;
-    cutlass::Barrier::arrive_inc(counters, threadIdx.x, 0, 1);
-    cutlass::Barrier::wait_eq(counters, threadIdx.x, 0, kProjectionSplits);
-    if (first_row + split < args.tokens)
-        finish_mega<kProjectionThreads, true>(args, first_row + split);
-    __syncthreads();
-    if (threadIdx.x == 0 && atomicAdd(counters + 1, 1) == kProjectionSplits - 1) {
-        atomicExch(counters, 0);
-        atomicExch(counters + 1, 0);
+    const int tile_stride = gridDim.x / kProjectionSplits;
+    const int tiles = 1 + (args.tokens - 1) / kMmaRows;
+    // Each resident team owns every split of a tile and advances to a disjoint counter.
+    for (int tile = blockIdx.x / kProjectionSplits; tile < tiles; tile += tile_stride) {
+        const int first_row = tile * kMmaRows;
+        project_exact<Aligned>(args, first_row, split);
+        int* counter = args.completion + 2 * tile;
+        cutlass::Barrier::arrive_inc(counter, threadIdx.x, 0, 1);
+        cutlass::Barrier::wait_lt(counter, threadIdx.x, 0, kProjectionSplits);
+        if (first_row + split < args.tokens)
+            finish_mega<kProjectionThreads, Aligned>(args, first_row + split);
+        __syncthreads();
+        // The second group of arrivals wraps the counter only after all consumers passed the wait.
+        if (threadIdx.x == 0)
+            atomicInc(reinterpret_cast<unsigned*>(counter), 2 * kProjectionSplits - 1);
     }
 #endif
 }

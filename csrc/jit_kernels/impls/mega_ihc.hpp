@@ -1,5 +1,7 @@
 #pragma once
 
+#include <algorithm>
+
 #include "../../jit/compiler.hpp"
 #include "../../jit/kernel_runtime.hpp"
 #include "../../utils/lazy_init.hpp"
@@ -16,10 +18,12 @@ public:
         LaunchArgs launch_args;
         ihc::Args kernel_args;
         Phase phase;
+        bool vector_aligned = false;
     };
 
     static auto compile_key(const Args& args) {
-        return std::make_tuple(args.phase, args.launch_args.block_dim.x);
+        return std::make_tuple(args.phase, args.launch_args.block_dim.x, args.vector_aligned,
+                               args.phase == Phase::MmaRow ? args.kernel_args.tokens : 0);
     }
 
     static std::shared_ptr<KernelRuntime> build(const Args& args) {
@@ -29,12 +33,16 @@ public:
 
     static std::string generate_impl(const Args& args) {
         const auto* op = device_name(args.phase);
+        std::string specialization = args.phase == Phase::MmaFused
+            ? (args.vector_aligned ? "<true>" : "<false>") : "";
+        if (args.phase == Phase::MmaRow)
+            specialization = fmt::format("<{}>", args.kernel_args.tokens);
         return fmt::format(R"(
 #include <deep_gemm/impls/ppu_mega_ihc.cuh>
 extern "C" __global__ __launch_bounds__({}) void ppu_ihc_{}(deep_gemm::ihc::Args args) {{
-    deep_gemm::ihc::{}(args);
+    deep_gemm::ihc::{}{}(args);
 }}
-)", args.launch_args.block_dim.x, op, op);
+)", args.launch_args.block_dim.x, op, op, specialization);
     }
 
     static void launch_impl(const KernelHandle& kernel, LaunchConfigHandle config, const Args& args) {
@@ -58,9 +66,10 @@ extern "C" __global__ __launch_bounds__({}) void ppu_ihc_{}(deep_gemm::ihc::Args
             case Phase::PostOE: return "post_oe";
             case Phase::GateMix: return "gate_mix";
             case Phase::GateMixNorm: return "gate_mix_norm";
-            case Phase::MmaDirectProject: return "mma_direct_project";
+            case Phase::MmaTile: return "mma_tile";
+            case Phase::MmaRow: return "mma_row";
+            case Phase::MmaRowStreamed: return "mma_row_streamed";
             case Phase::MmaFused: return "mma_fused";
-            case Phase::MmaFinish: return "mma_finish";
         }
         DG_HOST_UNREACHABLE("Invalid iHC kernel phase");
     }
@@ -71,12 +80,31 @@ inline void launch(const ihc::Args& kernel_args, Phase phase, int blocks, int th
     Runtime::launch(Runtime::build(args), args);
 }
 
+inline bool launch_row_projection(const ihc::Args& kernel_args, bool vector_aligned) {
+    if (!vector_aligned || !kernel_args.packed_fn)
+        return false;
+    const int rows = kernel_args.tokens;
+    if (rows == 256) {
+        constexpr int smem = kStreamedStages * kProjectionSplits * kStreamedRows * kStreamedVectors * sizeof(Bf16x8);
+        const Runtime::Args args{{dim3(rows / kStreamedRows), dim3(kNormThreads), smem}, kernel_args, Phase::MmaRowStreamed};
+        Runtime::launch(Runtime::build(args), args);
+        return true;
+    }
+    if (rows != 32 && rows != 128)
+        return false;
+    const int rows_per_block = row_projection_tile(rows);
+    const int smem = rows_per_block * kFeatures * sizeof(__ppu_bfloat16);
+    const Runtime::Args args{{dim3(rows / rows_per_block), dim3(kNormThreads), smem},
+                             kernel_args, Phase::MmaRow, true};
+    Runtime::launch(Runtime::build(args), args);
+    return true;
+}
+
 inline void launch_projection(const ihc::Args& kernel_args, bool vector_aligned) {
-    const int tiles = (kernel_args.tokens + kMmaRows - 1) / kMmaRows;
-    const int blocks = tiles * kProjectionSplits;
-    if (vector_aligned && device_runtime->get_prop()->cooperativeLaunch) {
+    const int tiles = 1 + (kernel_args.tokens - 1) / kMmaRows;
+    if (device_runtime->get_prop()->cooperativeLaunch) {
         constexpr int threads = kProjectionThreads;
-        const Runtime::Args args{{dim3(blocks), dim3(threads), 0}, kernel_args, Phase::MmaFused};
+        Runtime::Args args{{dim3(1), dim3(threads), 0}, kernel_args, Phase::MmaFused, vector_aligned};
         const auto kernel = Runtime::build(args);
         int active_blocks_per_sm = 0;
 #if HGGCRT_VERSION >= 12080 && defined(DG_JIT_USE_RUNTIME_API)
@@ -86,13 +114,14 @@ inline void launch_projection(const ihc::Args& kernel_args, bool vector_aligned)
         DG_HGGC_DRIVER_CHECK(lazy_hgOccupancyMaxActiveBlocksPerMultiprocessor(
             &active_blocks_per_sm, kernel->kernel, threads, 0));
 #endif
-        if (blocks <= int64_t(active_blocks_per_sm) * device_runtime->get_num_sms()) {
+        const int resident_tiles = active_blocks_per_sm * device_runtime->get_num_sms() / kProjectionSplits;
+        if (resident_tiles > 0) {
+            args.launch_args.grid_dim.x = std::min(tiles, resident_tiles) * kProjectionSplits;
             Runtime::launch(kernel, args);
             return;
         }
     }
-    launch(kernel_args, Phase::MmaDirectProject, blocks, kProjectionThreads);
-    launch(kernel_args, Phase::MmaFinish, kernel_args.tokens, kNormThreads);
+    launch(kernel_args, Phase::MmaTile, tiles, kProjectionThreads);
 }
 
 } // namespace deep_gemm::ihc

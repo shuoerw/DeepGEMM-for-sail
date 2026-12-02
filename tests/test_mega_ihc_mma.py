@@ -8,16 +8,21 @@ pytestmark = requires_m890
 
 
 @pytest.mark.parametrize(
-    "tokens, split_size, offset",
-    [(1, 256, 0), (16, 128, 0), (64, 256, 0), (128, 512, 0), (128, 512, 2), (256, 256, 0)],
+    "tokens, split_size, offset, sm_budget",
+    [(1, 256, 0, None), (16, 128, 0, None), (32, 256, 0, None), (64, 256, 0, None),
+     (128, 512, 0, None), (128, 512, 2, None), (256, 256, 0, None),
+     (513, 256, 0, None), (33, 256, 1, 1)],
 )
 @pytest.mark.parametrize("quantize", [False, True])
-def test_packed_mma_ihc(tokens, split_size, offset, quantize):
+def test_packed_mma_ihc(tokens, split_size, offset, sm_budget, quantize, request):
+    if sm_budget is not None:
+        previous_budget = deep_gemm.get_num_sms()
+        request.addfinalizer(lambda: deep_gemm.set_num_sms(previous_budget))
+        deep_gemm.set_num_sms(sm_budget)
     torch.manual_seed(1298)
     device = torch.device("cuda", 0)
     x = torch.randn((tokens, 4, 4096), dtype=torch.bfloat16, device=device)
     if offset:
-        # Pair-aligned storage exercises the two-launch fallback for vector loads.
         x = x.new_empty(x.numel() + offset)[offset:].view_as(x).copy_(x)
     prev = torch.randn_like(x[:, 0]).contiguous()
     prev_post = torch.randn((tokens, 4), device=device).sigmoid()
@@ -69,7 +74,17 @@ def test_packed_mma_ihc(tokens, split_size, offset, quantize):
 
     run()
     verify()
-    if tokens in (128, 256):
+    if quantize and (tokens == 32 or tokens >= 128 or sm_budget is not None):
+        with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as trace:
+            run()
+            torch.cuda.synchronize()
+        kernels = [event for event in trace.events() if event.device_type == torch.autograd.DeviceType.CUDA]
+        assert len(kernels) == 1, [event.name for event in kernels]
+        if tokens in (32, 128, 256) and offset == 0 and sm_budget is None:
+            expected = "ppu_ihc_mma_row_streamed" if tokens == 256 else "ppu_ihc_mma_row"
+            assert kernels[0].name == expected
+
+    if tokens >= 128 or sm_budget is not None:
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             run()

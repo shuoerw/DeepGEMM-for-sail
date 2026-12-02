@@ -10,7 +10,7 @@ pytestmark = requires_m890
 @pytest.mark.parametrize("rows,packed,oe_count", [
     (1, False, 0), (15, True, 1), (16, False, 0), (17, True, 3),
     (32, True, 0), (32, True, 2), (64, True, 0), (128, True, 2),
-    (255, True, 0), (256, True, 1),
+    (255, True, 0), (256, True, 1), (513, True, 3),
 ])
 def test_matches_native_ihc(rows, packed, oe_count):
     native = pytest.importorskip("mimo_v3_ppu.native").native

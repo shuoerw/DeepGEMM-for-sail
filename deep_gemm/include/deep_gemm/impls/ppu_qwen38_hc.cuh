@@ -29,7 +29,7 @@ using Gemm = mainloop::Mainloop<BF, copy::AiuG2SAtom<BF, M, K>, LoadB,
     copy::TsmS2RAtom<BF, M, K, false>, copy::TsmS2RAtom<BF, N, K, true>,
     mma::Bf16MmaAtom, M, N, K, WarpM, WarpN, K, Stages, true, false>;
 
-__device__ __forceinline__ float sigmoid(float x) { return 1.f / (1.f + expf(-x)); }
+__device__ __forceinline__ float sigmoid(float x) { return __ppu_sgmdf(x); }
 
 __device__ __forceinline__ void coordinates(int m, int n, int j, int reg, int& row, int& col) {
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
@@ -43,78 +43,83 @@ __device__ __forceinline__ void gemm_tile(const typename Op::Params& p, char* sm
     Op::run(p, smem, warp, warp / (N / WarpN), warp % (N / WarpN), 0, m, n, acc);
 }
 
-// One CTA owns a complete stream of a token. The two BF16 rounding points
-// match separate residual injection and grouped Gemma RMSNorm.
+template <int Vec>
+struct alignas(sizeof(BF) * Vec) Pack {
+    BF v[Vec];
+};
+
+// Each group reduces one token/stream. Keep the BF16 combined values in
+// registers until the RMS scale is available, then write the normalized row.
+template <int Group>
 __device__ __forceinline__ void combine_norm(const BF* x, const BF* residual, const BF* prev,
         const BF* weight, BF* combined, BF* norm, int rows, int norm_stride, float eps) {
-    __shared__ float sums[Threads / 32];
-    for (int task = blockIdx.x; task < rows * Streams; task += gridDim.x) {
-        const int row = task / Streams, stream = task % Streams;
+    constexpr int Vec = 8, Groups = Threads / Group, Warps = Group / 32;
+    constexpr int Packs = (H / Vec + Group - 1) / Group;
+    static_assert(Threads % Group == 0 && Group % 32 == 0 && Warps <= 32 && H % Vec == 0);
+    __shared__ float sums[Groups][Warps];
+    const int group = threadIdx.x / Group, lane = threadIdx.x % Group;
+    for (int first = blockIdx.x * Groups; first < rows * Streams; first += gridDim.x * Groups) {
+        const int task = first + group, row = task / Streams, stream = task % Streams;
+        const bool valid = task < rows * Streams;
         const int64_t base = int64_t(task) * H;
-        const float scale = 2.f * sigmoid(float(prev[task]));
+        const float scale = valid ? 2.f * sigmoid(float(prev[task])) : 0.f;
+        Pack<Vec> values[Packs];
         float sum = 0.f;
-        constexpr int Vec = 8;
-        constexpr int Packs = (H / Vec + Threads - 1) / Threads;
-        struct alignas(16) Pack { BF v[Vec]; };
-        Pack values[Packs];
         #pragma unroll
         for (int i = 0; i < Packs; ++i) {
-            const int d = (threadIdx.x + i * Threads) * Vec;
-            if (d < H) {
-                Pack block = *reinterpret_cast<const Pack*>(x + int64_t(row) * H + d);
-                Pack res = *reinterpret_cast<const Pack*>(residual + base + d);
+            const int d = (lane + i * Group) * Vec;
+            if (valid && d < H) {
+                auto block = *reinterpret_cast<const Pack<Vec>*>(x + int64_t(row) * H + d);
+                auto res = *reinterpret_cast<const Pack<Vec>*>(residual + base + d);
                 #pragma unroll
                 for (int j = 0; j < Vec; ++j) {
                     values[i].v[j] = BF(fmaf(float(block.v[j]), scale, float(res.v[j])));
                     const float val = float(values[i].v[j]);
                     sum = fmaf(val, val, sum);
                 }
-                *reinterpret_cast<Pack*>(combined + base + d) = values[i];
+                *reinterpret_cast<Pack<Vec>*>(combined + base + d) = values[i];
             }
         }
         sum = math::warp_reduce_sum<32>(sum);
-        if (threadIdx.x % 32 == 0) sums[threadIdx.x / 32] = sum;
+        if (lane % 32 == 0) sums[group][lane / 32] = sum;
         __syncthreads();
-        if (threadIdx.x == 0) {
-            float total = 0.f;
-            #pragma unroll
-            for (int i = 0; i < Threads / 32; ++i) total += sums[i];
-            sums[0] = rsqrtf(total / H + eps);
-        }
+        sum = lane % 32 < Warps ? sums[group][lane % 32] : 0.f;
+        sum = math::warp_reduce_sum<32>(sum);
         __syncthreads();
-        const float inv = sums[0];
+        const float inv = rsqrtf(sum / H + eps);
         #pragma unroll
         for (int i = 0; i < Packs; ++i) {
-            const int d = (threadIdx.x + i * Threads) * Vec;
-            if (d < H) {
-                Pack w = *reinterpret_cast<const Pack*>(weight + stream * norm_stride + d);
-                Pack y;
+            const int d = (lane + i * Group) * Vec;
+            if (valid && d < H) {
+                auto w = *reinterpret_cast<const Pack<Vec>*>(weight + stream * norm_stride + d);
+                Pack<Vec> y;
                 #pragma unroll
                 for (int j = 0; j < Vec; ++j)
                     y.v[j] = BF(float(values[i].v[j]) * inv * (1.f + float(w.v[j])));
-                *reinterpret_cast<Pack*>(norm + base + d) = y;
+                *reinterpret_cast<Pack<Vec>*>(norm + base + d) = y;
             }
         }
-        __syncthreads();
     }
 }
 
-template <int Splits>
+template <int Splits, int FixedRows>
 __device__ __forceinline__ void run(const BF* x, const BF* residual, const BF* prev, const BF* weight,
         const BF* down, const BF* up, BF* mixed, BF* combined, BF* norm, BF* inject,
-        float* partial, BF* act, int rows, int norm_stride, float eps) {
+        float* partial, BF* act, int runtime_rows, int norm_stride, float eps) {
+    const int rows = FixedRows ? FixedRows : runtime_rows;
     extern __shared__ __align__(128) char smem[];
     const int panels = (rows + M - 1) / M;
     auto grid = cooperative_groups::this_grid();
-    combine_norm(x, residual, prev, weight, combined, norm, rows, norm_stride, eps);
+    combine_norm<Splits == 10 ? 64 : 128>(x, residual, prev, weight, combined, norm, rows, norm_stride, eps);
     grid.sync();
 
     constexpr int split_k = Width / Splits;
     static_assert(Width % Splits == 0 && split_k % K == 0);
     constexpr int down_tiles = (Projections + N - 1) / N;
     for (int task = blockIdx.x; task < panels * down_tiles * Splits; task += gridDim.x) {
-        const int split = task % Splits, m = task / (Splits * down_tiles) * M;
-        const int n = task / Splits % down_tiles * N;
+        // Adjacent CTAs use the same projection-weight tile for different row panels.
+        const int m = task % panels * M, n = task / panels % down_tiles * N;
+        const int split = task / (panels * down_tiles);
         using Down = Gemm<copy::AiuG2SAtom<BF, N, K>>;
         Down::Params p{norm + split * split_k, down + split * split_k, rows, Projections, split_k, Width, Width};
         Acc acc{};
@@ -150,7 +155,7 @@ __device__ __forceinline__ void run(const BF* x, const BF* residual, const BF* p
     constexpr int slice = N / Streams;
     static_assert(M * N * sizeof(BF) <= Stages * (M + N) * K * sizeof(BF));
     for (int task = blockIdx.x; task < panels * (H / slice); task += gridDim.x) {
-        const int m = task / (H / slice) * M, n = task % (H / slice) * slice;
+        const int m = task % panels * M, n = task / panels * slice;
         using Up = Gemm<UpLoad>;
         Up::Params p{act, up, rows, Width, Rank, Rank, Rank};
         Acc acc{};
@@ -166,16 +171,24 @@ __device__ __forceinline__ void run(const BF* x, const BF* residual, const BF* p
             }
         }
         __syncthreads();
-        for (int i = threadIdx.x; i < M * slice; i += Threads) {
-            const int row = m + i / slice, col = n + i % slice;
+        constexpr int Vec = 4;
+        static_assert(slice % Vec == 0);
+        for (int i = threadIdx.x * Vec; i < M * slice; i += Threads * Vec) {
+            const int r = i / slice, c = i % slice, row = m + r, col = n + c;
             if (row < rows) {
-                float sum = 0.f;
+                float sums[Vec]{};
                 #pragma unroll
                 for (int b = 0; b < Streams; ++b) {
-                    const float gate = float(gates[(i / slice) * N + b * slice + i % slice]);
-                    sum = fmaf(sigmoid(gate), float(norm[int64_t(row) * Width + b * H + col]), sum);
+                    auto gate = *reinterpret_cast<const Pack<Vec>*>(gates + r * N + b * slice + c);
+                    auto y = *reinterpret_cast<const Pack<Vec>*>(norm + int64_t(row) * Width + b * H + col);
+                    #pragma unroll
+                    for (int j = 0; j < Vec; ++j)
+                        sums[j] = fmaf(sigmoid(float(gate.v[j])), float(y.v[j]), sums[j]);
                 }
-                mixed[int64_t(row) * H + col] = BF(sum * 0.25f);
+                Pack<Vec> result;
+                #pragma unroll
+                for (int j = 0; j < Vec; ++j) result.v[j] = BF(sums[j] * 0.25f);
+                *reinterpret_cast<Pack<Vec>*>(mixed + int64_t(row) * H + col) = result;
             }
         }
         __syncthreads();

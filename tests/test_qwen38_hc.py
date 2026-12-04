@@ -24,7 +24,10 @@ def reference(x, residual, prev, weight, down, up, eps):
 
 @pytest.mark.parametrize(
     "rows,padding,shared_norm",
-    [(0, 0, True), (1, 0, False), (37, 28, True), (65, 0, False), (192, 60, False)],
+    [
+        (0, 0, True), (1, 0, False), (37, 28, True), (48, 0, True), (64, 28, False),
+        (65, 0, False), (128, 60, True), (192, 60, False), (256, 0, False),
+    ],
 )
 def test_qwen38_hc(rows, padding, shared_norm):
     if not torch.cuda.is_available() or torch.cuda.get_device_name() != "ZW-M890P":
@@ -39,7 +42,7 @@ def test_qwen38_hc(rows, padding, shared_norm):
     down, up = rand(324 + padding, 10240, scale=0.01), rand(10240, 320, scale=0.05)
     args = (x, residual, prev, weight, down, up, 1e-6)
     outputs = deep_gemm.qwen38_hc(*args)
-    if rows == 192:
+    if rows in (48, 64, 128, 192, 256):
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             outputs = deep_gemm.qwen38_hc(*args)

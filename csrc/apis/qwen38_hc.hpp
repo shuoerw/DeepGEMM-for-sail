@@ -32,9 +32,9 @@ using namespace deep_gemm::qwen38_hc;
 extern "C" __global__ __launch_bounds__(Threads) void ppu_qwen38_hc(
     const BF* x, const BF* residual, const BF* prev, const BF* weight, const BF* down, const BF* up,
     BF* mixed, BF* combined, BF* norm, BF* inject, float* partial, BF* act, int rows, int norm_stride, float eps) {{
-    run<{}>(x, residual, prev, weight, down, up, mixed, combined, norm, inject, partial, act, rows, norm_stride, eps);
+    run<{}, {}>(x, residual, prev, weight, down, up, mixed, combined, norm, inject, partial, act, rows, norm_stride, eps);
 }}
-)", a.splits);
+)", a.splits, a.rows == 48 || a.rows == 64 || a.rows == 128 || a.rows == 256 ? a.rows : 0);
     }
 
     static int resident_blocks(const KernelHandle& kernel) {
@@ -89,7 +89,9 @@ static auto qwen38_hc(const torch::Tensor& x, const torch::Tensor& residual, con
         const auto prop = device_runtime->get_prop();
         TORCH_CHECK(prop->major == 8 && prop->minor == 9 && prop->cooperativeLaunch,
                     "qwen38_hc requires a PPU0015 with cooperative launch support");
-        const int splits = rows <= 64 ? 16 : 8;
+        // Fill the cooperative grid for small decode batches, and cut split-K
+        // scratch traffic as the number of independent row panels grows.
+        const int splits = rows <= 64 ? 20 : (rows <= 128 ? 10 : 8);
         auto partial = torch::empty({rows, splits, Projections}, x.options().dtype(at::kFloat));
         auto act = torch::empty({rows, Rank}, x.options());
         Runtime::Args args{{dim3(1), dim3(Threads), SharedBytes}, x.data_ptr(), residual.data_ptr(),
